@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-gui"
-version = "0.2.0"
+version = "0.3.0"
 description = "Giao diện điều khiển và phối hợp Agent (Antigravity · Codex · Claude Code) cho mọi dự án."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,6 +12,7 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+vault = ["keyring>=25,<26"]
 
 [project.scripts]
 agent-gui = "automation.review_loop.__main__:main"

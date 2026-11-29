@@ -176,7 +176,7 @@ def snapshot_failures(s):
     return failures
 
 
-def create_job(root, task, criteria, max_rounds=3, allow_data=False, milestone="M5", models=None, minutes=90, agents=None, max_agent_calls=30):
+def create_job(root, task, criteria, max_rounds=3, allow_data=False, milestone="M5", models=None, minutes=90, agents=None, max_agent_calls=30, hard_timeout=False):
     root = Path(root).resolve()
     if not root.is_dir():
         raise ValueError("Thư mục dự án không tồn tại.")
@@ -194,6 +194,8 @@ def create_job(root, task, criteria, max_rounds=3, allow_data=False, milestone="
     if type(max_agent_calls) is not int or not 1 <= max_agent_calls <= 100:
         raise ValueError("Giới hạn lượt gọi Agent: 1–100.")
     mode = "dharma" if is_dharma_project(root) else "general"
+    if hard_timeout and (allow_data or mode == "dharma"):
+        raise ValueError("Hard timeout only for explicitly approved disposable general workspaces without data writes.")
     folder = root / "logs/review_loop" / (datetime.now().strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:6])
     folder.mkdir(parents=True)
     request = {
@@ -208,6 +210,7 @@ def create_job(root, task, criteria, max_rounds=3, allow_data=False, milestone="
         "agents": normalized_agents,
         "minutes": int(minutes),
         "max_agent_calls": max_agent_calls,
+        "hard_timeout": bool(hard_timeout),
     }
     write_json(folder / "request.json", request)
     state = {
@@ -394,6 +397,11 @@ trong dự án, không thêm :số_dòng. Không lấy tổng khớp làm bằng
             self.request = json.loads(request_bytes)
             if Path(self.request["project"]).resolve() != self.root:
                 raise ValueError("Thư mục dự án đã thay đổi.")
+            hard = self.request.get("hard_timeout", False)
+            if hard and (self.request["allow_data_writes"] or self.is_dharma):
+                raise ValueError("Hard timeout not allowed for data transactions.")
+            if isinstance(self.runner, ProcessRunner):
+                self.runner.hard_timeout = hard
             if self.state["status"] in TERMINAL:
                 return self.state["status"]
             if pid_alive(self.state.get("pid")):

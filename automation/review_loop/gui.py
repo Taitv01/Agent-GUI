@@ -132,6 +132,10 @@ class App:
 
         self._build_run_tab(self.tab_run)
         self._build_conn_tab(self.tab_conn)
+        from .dashboard import Dashboard
+        self.tab_dashboard = ttk.Frame(self.notebook, padding=14)
+        self.notebook.add(self.tab_dashboard, text="03   Project Dashboard")
+        self.dashboard = Dashboard(self.tab_dashboard, self)
 
         window.protocol("WM_DELETE_WINDOW", self.close)
         window.deiconify()
@@ -475,6 +479,8 @@ class App:
                 self.project.set(path)
 
     def start(self):
+        if getattr(getattr(self, "dashboard", None), "active", False):
+            return
         try:
             self.save_provider_config(refresh=False)
             agents = self.selected_agents()
@@ -497,6 +503,8 @@ class App:
             messagebox.showerror("Chưa bắt đầu", str(e))
 
     def resume(self):
+        if getattr(getattr(self, "dashboard", None), "active", False):
+            return
         path = filedialog.askopenfilename(initialdir=str(Path(self.project.get()) / "logs/review_loop"),
                                           title="Chọn state.json của phiên", filetypes=[("Trạng thái phiên", "state.json")])
         if path:
@@ -592,6 +600,9 @@ class App:
             os.startfile(str(path))
 
     def close(self):
+        if getattr(getattr(self, "dashboard", None), "active", False):
+            messagebox.showinfo("Queue", "Chờ phiên hàng đợi kết thúc trước khi đóng.")
+            return
         if self.active:
             messagebox.showinfo("Phiên đang chạy", "Chọn Dừng sau lượt hiện tại, đợi Đã tạm dừng rồi đóng cửa sổ.")
         else:
