@@ -21,6 +21,7 @@ def main():
     run.add_argument("--milestone", default="M5")
     run.add_argument("--allow-data-writes", action="store_true")
     run.add_argument("--minutes", type=int, default=90)
+    run.add_argument("--max-agent-calls", type=int, default=30, help="Ngân sách lượt gọi Agent, gồm lượt lỗi/retry (1–100)")
     for name in ["resume", "pause", "status"]:
         sub.add_parser(name).add_argument("folder", type=Path)
     args = p.parse_args()
@@ -51,13 +52,13 @@ def main():
     if args.command == "run":
         criteria = (
             [s.strip() for s in args.criteria_file.read_text(encoding="utf-8-sig").splitlines() if s.strip()]
-            if args.criteria_file and args.criteria_file.is_file()
+            if args.criteria_file
             else []
         )
         agents = {"worker": args.worker, "reviewer": args.reviewer, "final": args.final}
         folder = create_job(args.project, args.task_file.read_text(encoding="utf-8-sig"),
                             criteria, args.max_rounds, args.allow_data_writes,
-                            args.milestone, minutes=args.minutes, agents=agents)
+                            args.milestone, minutes=args.minutes, agents=agents, max_agent_calls=args.max_agent_calls)
         print(f"Phiên: {folder}", flush=True)
     else:
         folder = args.folder

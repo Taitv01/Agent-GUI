@@ -96,3 +96,7 @@ py -c "import runpy; runpy.run_path('tests/manual_ui_preview.py', run_name='__ma
 ```
 
 Ảnh kiểm tra được lưu tại `logs/ui-preview/`; cấu hình tài khoản thật không bị thay đổi.
+
+## Orchestrator 2.0 — foundation (0.2.0)
+
+Phiên mới mặc định tối đa 30 lượt gọi Agent (bao gồm lượt lỗi). CLI hỗ trợ `--max-agent-calls 1..100`. Trạng thái và thời gian từng lượt được lưu trong state.json; hết ngân sách dừng với LIMIT_REACHED. Agy không còn tự cấp wildcard command(*); cần quyền CLI phù hợp. Giới hạn phút vẫn là deadline mềm, không phải hard timeout. Xem [audit và phạm vi](docs/ORCHESTRATOR_V2.md).

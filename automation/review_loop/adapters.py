@@ -52,9 +52,15 @@ def load_provider_settings() -> dict:
 
 def save_provider_settings(data: dict) -> Path:
     SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = SETTINGS_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, SETTINGS_PATH)
+    fd, name = tempfile.mkstemp(prefix="providers-", suffix=".tmp", dir=SETTINGS_PATH.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, SETTINGS_PATH)
+    finally:
+        Path(name).unlink(missing_ok=True)
     return SETTINGS_PATH
 
 
@@ -279,7 +285,7 @@ def commands(role, folder, project, model="", prompt="", provider=""):
     if provider == "agy":
         if role == "worker":
             args = [executable("agy"), "--mode", "accept-edits",
-                    "--settings", '{"permissions":{"allow":["command(*)"]}}',
+                    # Do not auto-authorize arbitrary shell commands. Native policy still applies.
                     "--output-format", "json", "--json-schema", str(schema_path)]
         else:
             args = [executable("agy"), "--mode", "plan", "--sandbox",
@@ -354,7 +360,9 @@ def ping_provider(provider: str, model: str = "") -> tuple[bool, str]:
             )
             res = runner.agent("worker", prompt, tmp, tmp / "ping", model=model, minutes=2, provider=provider)
             dt = time.monotonic() - t0
-            return True, f"✅ Kết nối OK ({dt:.1f}s): {res.get('summary', 'OK')}"
+            if res["status"] != "COMPLETED" or res["blockers"]:
+                return False, f"❌ Agent trả BLOCKED ({dt:.1f}s)."
+            return True, f"✅ Kết nối OK ({dt:.1f}s)"
     except Exception as e:
         dt = time.monotonic() - t0
         return False, f"❌ Lỗi ({dt:.1f}s): {e}"
