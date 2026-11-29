@@ -21,7 +21,7 @@ class Dashboard:
         ttk.Label(parent, textvariable=self.summary, style="Section.TLabel").pack(anchor="w", pady=5)
         bar = ttk.Frame(parent)
         bar.pack(fill="x")
-        for label, callback in [("Thêm phiên", self.add), ("Phê duyệt", self.approve),
+        for label, callback in [("Tạo từ Tab 01", self.add_current), ("Thêm phiên", self.add), ("Phê duyệt", self.approve),
                                 ("Chạy tiếp theo", self.run_next), ("Làm mới", self.refresh),
                                 ("Gợi ý model", self.suggest)]:
             ttk.Button(bar, text=label, command=callback).pack(side="left", padx=2)
@@ -85,6 +85,19 @@ class Dashboard:
             self.show(f"{row['project']}\n{req['task']}\n{state['status']} / {state['phase']}\n{tail}")
         except Exception as exc:
             self.show(str(exc))
+
+    def add_current(self):
+        if self.active or self.app.active:
+            return
+        priority = simpledialog.askinteger("Ưu tiên", "0–100", initialvalue=50, minvalue=0, maxvalue=100)
+        if priority is None:
+            return
+        try:
+            folder = self.app.prepare_session()
+            self.store.add(folder, priority)
+            self.refresh()
+        except Exception as exc:
+            messagebox.showerror("Queue", str(exc))
 
     def add(self):
         path = filedialog.askopenfilename(title="Chọn request.json của phiên", filetypes=[("Request", "request.json")])

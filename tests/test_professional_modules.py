@@ -105,3 +105,41 @@ def test_vault_migration_not_plaintext(tmp_path, monkeypatch):
     adapters.save_provider_settings({"glm":{"api_key":"test-secret","credential_store":"keyring"}})
     assert "test-secret" not in path.read_text()
     assert adapters.load_provider_settings()["glm"]["api_key"] == "test-secret"
+
+
+def test_reconcile_interrupted_session(tmp_path):
+    store = TaskQueue(tmp_path / "queue.db")
+    folder = session(tmp_path / "one", "original")
+    i = store.add(folder)
+    store.approve(i)
+    assert store.claim()["id"] == i
+    path = folder / "state.json"
+    state = json.loads(path.read_text(encoding="utf8"))
+    state["status"] = "RUNNING"
+    state["pid"] = os.getpid()
+    path.write_text(json.dumps(state), encoding="utf8")
+    with pytest.raises(RuntimeError, match="PID"):
+        store.reconcile(i)
+    state["pid"] = None
+    path.write_text(json.dumps(state), encoding="utf8")
+    assert store.reconcile(i) == "NEEDS_ATTENTION"
+    assert json.loads(path.read_text(encoding="utf8"))["status"] == "NEEDS_ATTENTION"
+    store.approve(i)
+    assert store.claim()["id"] == i
+
+
+def test_enqueue_cli_never_dispatches(tmp_path, monkeypatch, capsys):
+    from automation.review_loop import __main__ as cli, task_queue
+    project = tmp_path / "project"
+    project.mkdir()
+    task = tmp_path / "task.txt"
+    task.write_text("test", encoding="utf8")
+    store = TaskQueue(tmp_path / "queue.db")
+    monkeypatch.setattr(task_queue, "TaskQueue", lambda: store)
+    monkeypatch.setattr(sys, "argv", ["agent-gui", "run", "--project", str(project),
+                                      "--task-file", str(task), "--reviewer", "none",
+                                      "--final", "none", "--enqueue", "--priority", "99"])
+    assert cli.main() == 0
+    assert store.list()[0]["status"] == "PENDING_APPROVAL"
+    assert store.list()[0]["priority"] == 99
+    assert store.claim() is None

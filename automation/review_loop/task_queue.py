@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
 
-from .core import Controller
+from .core import Controller, project_lock, pid_alive, write_json, now
 
 DEFAULT_DB = Path.home() / ".agent_gui" / "queue.sqlite3"
 
@@ -102,7 +102,7 @@ class TaskQueue:
             if digest != row["request_hash"]:
                 raise ValueError("Approved request changed")
             if state["status"] == "RUNNING":
-                raise RuntimeError("Uncertain existing session; inspect before running")
+                raise RuntimeError("Uncertain existing session; inspect and reconcile before running")
             result = controller_factory(folder, notify).run()
         except Exception:
             # No automatic retry; inspect the session logs and approve again.
@@ -113,7 +113,27 @@ class TaskQueue:
     def reconcile(self, task_id):
         """Explicit operator action ONLY after confirming all prior processes stopped."""
         with self.connect() as c:
-            changed = c.execute("UPDATE tasks SET status='NEEDS_ATTENTION',result='operator reconciliation',updated=? WHERE id=? AND status='RUNNING'",
-                                (timestamp(), task_id)).rowcount
-            if changed != 1:
-                raise ValueError("Task is not RUNNING")
+            row = c.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not row or row["status"] not in {"RUNNING", "NEEDS_ATTENTION"}:
+            raise ValueError("Task is not awaiting reconciliation")
+        folder, root, digest, _, _ = session_info(row["folder"])
+        with project_lock(root):
+            _, _, current_digest, _, state = session_info(folder)
+            if digest != row["request_hash"] or current_digest != digest:
+                raise ValueError("Approved request changed")
+            if pid_alive(state.get("pid")):
+                raise RuntimeError("Previous CLI PID still alive; reconciliation refused")
+            with self.connect() as c:
+                c.execute("BEGIN IMMEDIATE")
+                current = c.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if not current or current["status"] not in {"RUNNING", "NEEDS_ATTENTION"}:
+                    raise RuntimeError("Queue state changed; inspect again")
+                # Preserve a terminal controller checkpoint rather than replaying it.
+                terminal = state["status"] in {"READY_FOR_REVIEW", "LIMIT_REACHED"}
+                result = state["status"] if terminal else "NEEDS_ATTENTION"
+                if state["status"] == "RUNNING":
+                    state.update(status="NEEDS_ATTENTION", error="Operator reconciled interrupted execution; review side effects before retry", pid=None, updated_at=now())
+                    write_json(folder / "state.json", state)
+                c.execute("UPDATE tasks SET status=?,result='operator reconciliation',updated=? WHERE id=?",
+                          (result, timestamp(), task_id))
+                return result

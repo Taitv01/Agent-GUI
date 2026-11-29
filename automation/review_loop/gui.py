@@ -478,17 +478,11 @@ class App:
             if path:
                 self.project.set(path)
 
-    def start(self):
-        if getattr(getattr(self, "dashboard", None), "active", False):
-            return
-        try:
-            self.save_provider_config(refresh=False)
-            agents = self.selected_agents()
-            for role, prov in agents.items():
-                if prov != "none":
-                    executable(prov)
-            models = {k: v.get().strip() for k, v in self.provider_model_vars.items() if v.get().strip()}
-            self.folder = create_job(
+    def prepare_session(self):
+        self.save_provider_config(refresh=False)
+        agents = self.selected_agents()
+        models = {k: v.get().strip() for k, v in self.provider_model_vars.items() if v.get().strip()}
+        return create_job(
                 self.project.get(),
                 self.task.get("1.0", "end"),
                 [s.strip() for s in self.criteria.get("1.0", "end").splitlines() if s.strip()],
@@ -498,6 +492,15 @@ class App:
                 minutes=self.minutes.get(),
                 agents=agents,
             )
+
+    def start(self):
+        if getattr(getattr(self, "dashboard", None), "active", False):
+            return
+        try:
+            for prov in self.selected_agents().values():
+                if prov != "none":
+                    executable(prov)
+            self.folder = self.prepare_session()
             self.launch()
         except Exception as e:
             messagebox.showerror("Chưa bắt đầu", str(e))
