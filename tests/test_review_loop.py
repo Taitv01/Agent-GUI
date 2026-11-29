@@ -264,7 +264,9 @@ def test_fingerprint_ignores_sqlite_shm_and_locks(tmp_path):
                 pass
 
 
-def test_commands_and_cli_error_extraction(tmp_path):
+def test_commands_and_cli_error_extraction(tmp_path, monkeypatch):
+    monkeypatch.setattr("automation.review_loop.adapters.executable", lambda name: name)
+    monkeypatch.setattr("automation.review_loop.adapters.SETTINGS_PATH", tmp_path / "settings.json")
     folder = tmp_path / "turn_01"
     w_cmd = commands("worker", folder, tmp_path, model="gemini-pro", prompt="Làm nhiệm vụ X")
     assert "--print" in w_cmd

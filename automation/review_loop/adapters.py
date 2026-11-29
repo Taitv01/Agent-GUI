@@ -8,6 +8,7 @@ import tempfile
 import time
 
 from .contracts import REVIEW_SCHEMA, WORKER_SCHEMA, unwrap
+from .security import scoped_environment, validate_https_endpoint, process_group_options, stop_process_tree, redact, vault_get, vault_set
 
 PROVIDERS = {
     "agy": "Agy (Google Antigravity)",
@@ -47,14 +48,35 @@ def load_provider_settings() -> dict:
             pass
     # The dedicated GLM setting is authoritative for older, conflicting saves.
     default["models"]["glm"] = default["glm"].get("model") or "glm-4.7"
+    if default["glm"].get("credential_store") == "keyring":
+        default["glm"]["api_key"] = vault_get()
     return default
 
 
 def save_provider_settings(data: dict) -> Path:
     SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = SETTINGS_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, SETTINGS_PATH)
+    # Preserve the selected vault even if the GUI reconstructs its glm settings.
+    import copy
+    data = copy.deepcopy(data)
+    prior = json.loads(SETTINGS_PATH.read_text(encoding="utf-8")) if SETTINGS_PATH.is_file() else {}
+    cfg = data.get("glm", {})
+    if cfg.get("credential_store") == "keyring" or prior.get("glm", {}).get("credential_store") == "keyring":
+        secret = cfg.get("api_key", "")
+        if secret:
+            vault_set(secret)
+        elif vault_get():
+            raise ValueError("Blank key would overwrite a vaulted credential; use OS vault to remove it")
+        cfg["credential_store"] = "keyring"
+        cfg["api_key"] = ""
+    fd, name = tempfile.mkstemp(prefix="providers-", suffix=".tmp", dir=SETTINGS_PATH.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, SETTINGS_PATH)
+    finally:
+        Path(name).unlink(missing_ok=True)
     return SETTINGS_PATH
 
 
@@ -178,7 +200,7 @@ def launch_login_terminal(provider: str, on_exit=None) -> str:
 
 
 def provider_env(provider: str) -> dict:
-    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    env = dict(scoped_environment(provider, os.environ), PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
     if provider == "glm":
         cfg = load_provider_settings().get("glm", {})
         key = (cfg.get("api_key") or os.environ.get("ZHIPU_API_KEY") or os.environ.get("GLM_API_KEY") or "").strip()
@@ -186,7 +208,7 @@ def provider_env(provider: str) -> dict:
             raise ValueError("Chưa cấu hình GLM API Key. Hãy nhập API Key ở tab 'Đăng nhập & Kết nối Agent'.")
         base_url = (cfg.get("base_url") or "https://api.z.ai/api/anthropic").strip()
         model = (cfg.get("model") or "glm-4.7").strip()
-        env["ANTHROPIC_BASE_URL"] = base_url
+        env["ANTHROPIC_BASE_URL"] = validate_https_endpoint(base_url)
         env["ANTHROPIC_AUTH_TOKEN"] = key
         env["ANTHROPIC_API_KEY"] = key
         env["ANTHROPIC_MODEL"] = model
@@ -279,7 +301,7 @@ def commands(role, folder, project, model="", prompt="", provider=""):
     if provider == "agy":
         if role == "worker":
             args = [executable("agy"), "--mode", "accept-edits",
-                    "--settings", '{"permissions":{"allow":["command(*)"]}}',
+                    # Do not auto-authorize arbitrary shell commands. Native policy still applies.
                     "--output-format", "json", "--json-schema", str(schema_path)]
         else:
             args = [executable("agy"), "--mode", "plan", "--sandbox",
@@ -307,7 +329,7 @@ def commands(role, folder, project, model="", prompt="", provider=""):
         if role == "worker":
             args = [exe, "--print", "--output-format", "json",
                     "--permission-mode", "acceptEdits",
-                    "--allowedTools", "Read,Edit,Write,Glob,Grep,Bash",
+                    "--allowedTools", "Read,Edit,Write,Glob,Grep",
                     "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
                     "--json-schema", json.dumps(schema, ensure_ascii=False)]
         else:
@@ -354,16 +376,19 @@ def ping_provider(provider: str, model: str = "") -> tuple[bool, str]:
             )
             res = runner.agent("worker", prompt, tmp, tmp / "ping", model=model, minutes=2, provider=provider)
             dt = time.monotonic() - t0
-            return True, f"✅ Kết nối OK ({dt:.1f}s): {res.get('summary', 'OK')}"
+            if res["status"] != "COMPLETED" or res["blockers"]:
+                return False, f"❌ Agent trả BLOCKED ({dt:.1f}s)."
+            return True, f"✅ Kết nối OK ({dt:.1f}s)"
     except Exception as e:
         dt = time.monotonic() - t0
         return False, f"❌ Lỗi ({dt:.1f}s): {e}"
 
 
 class ProcessRunner:
-    def __init__(self, notify=lambda msg: None, pid_changed=lambda pid: None):
+    def __init__(self, notify=lambda msg: None, pid_changed=lambda pid: None, hard_timeout=False):
         self.notify = notify
         self.pid_changed = pid_changed
+        self.hard_timeout = hard_timeout
 
     def run(self, args, prompt, cwd, folder, minutes=90, provider=""):
         """Soft deadline: never kill an agent while its guard transaction may be writing."""
@@ -372,23 +397,41 @@ class ProcessRunner:
         prompt_path = folder / "prompt.txt"
         prompt_path.write_text(prompt, encoding="utf-8")
         env = provider_env(provider) if provider else dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+        hard = self.hard_timeout and bool(provider)
+        secrets = [v for k, v in env.items() if any(t in k.upper() for t in ("API_KEY", "AUTH_TOKEN", "OAUTH_TOKEN"))]
+        options = {"creationflags": subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0}
+        options.update(process_group_options(hard))
         started, last_notice, overdue = time.monotonic(), 0, False
         with prompt_path.open("rb") as inp, (folder / "stdout.log").open("wb") as out, (folder / "stderr.log").open("wb") as err:
             proc = subprocess.Popen(args, cwd=cwd, stdin=inp, stdout=out, stderr=err,
                                     shell=False, env=env,
-                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                                    **options)
             self.pid_changed(proc.pid)
             self.notify(f"Tiến trình {proc.pid} ({provider or 'cmd'}) đang chạy; log: {folder}")
             while proc.poll() is None:
                 elapsed = time.monotonic() - started
                 if elapsed >= minutes * 60 and not overdue:
                     overdue = True
+                    if hard:
+                        self.notify("Hard timeout: stopping process tree; inspect disposable workspace before resuming.")
+                        stop_process_tree(proc)
+                        break
                     self.notify("Quá thời gian dự kiến. Chờ lượt hiện tại kết thúc rồi dừng; không ngắt thao tác dữ liệu giữa chừng.")
                 if elapsed - last_notice >= 30:
                     self.notify(f"Đang chờ CLI hoàn tất ({int(elapsed // 60)} phút). Có thể xem stdout.log / stderr.log.")
                     last_notice = elapsed
                 time.sleep(0.3)
             self.pid_changed(None)
+        # Raw files exist while running; redact known literal credentials on normal exit.
+        for name in ("stdout.log", "stderr.log", "final.json"):
+            path = folder / name
+            if path.is_file() and secrets:
+                original = path.read_text(encoding="utf-8", errors="replace")
+                cleaned = redact(original, secrets)
+                if cleaned != original:
+                    path.write_text(cleaned, encoding="utf-8")
+        if hard and overdue:
+            raise RuntimeError("Hard timeout: process stopped; outcome unknown, inspect workspace before resuming.")
         if proc.returncode:
             detail = _extract_cli_error(folder)
             suffix = f" Chi tiết: {detail}" if detail else ""

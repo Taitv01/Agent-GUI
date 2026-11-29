@@ -8,9 +8,11 @@ from pathlib import Path
 import inspect
 import sys
 import uuid
+import tempfile
+import time
 
 from .adapters import PROVIDERS, ROLE_DEFAULTS, ProcessRunner
-from .contracts import validate_review
+from .contracts import WORKER_SCHEMA, validate, validate_review
 
 GUARD = Path(".agents/skills/Skill_dharma-safe-run/scripts/guard.py")
 CRITICAL = ["AGENTS.md", str(GUARD), "SOURCES_WHITELIST.yaml", "config/sources_whitelist.yaml", "config/scraper_settings.yaml"]
@@ -47,9 +49,15 @@ def normalize_agents(agents=None) -> dict:
 
 def write_json(path, value):
     path = Path(path)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f, ensure_ascii=False, indent=2, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 def digest(path):
@@ -168,7 +176,7 @@ def snapshot_failures(s):
     return failures
 
 
-def create_job(root, task, criteria, max_rounds=3, allow_data=False, milestone="M5", models=None, minutes=90, agents=None):
+def create_job(root, task, criteria, max_rounds=3, allow_data=False, milestone="M5", models=None, minutes=90, agents=None, max_agent_calls=30, hard_timeout=False):
     root = Path(root).resolve()
     if not root.is_dir():
         raise ValueError("Thư mục dự án không tồn tại.")
@@ -183,7 +191,11 @@ def create_job(root, task, criteria, max_rounds=3, allow_data=False, milestone="
         cleaned_criteria = ["Hoàn thành đúng yêu cầu công việc đã giao."]
     if not 1 <= int(max_rounds) <= 10 or not 1 <= int(minutes) <= 1440:
         raise ValueError("Số vòng 1–10; thời gian mỗi lượt 1–1440 phút.")
+    if type(max_agent_calls) is not int or not 1 <= max_agent_calls <= 100:
+        raise ValueError("Giới hạn lượt gọi Agent: 1–100.")
     mode = "dharma" if is_dharma_project(root) else "general"
+    if hard_timeout and (allow_data or mode == "dharma"):
+        raise ValueError("Hard timeout only for explicitly approved disposable general workspaces without data writes.")
     folder = root / "logs/review_loop" / (datetime.now().strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:6])
     folder.mkdir(parents=True)
     request = {
@@ -197,12 +209,14 @@ def create_job(root, task, criteria, max_rounds=3, allow_data=False, milestone="
         "models": models or {},
         "agents": normalized_agents,
         "minutes": int(minutes),
+        "max_agent_calls": max_agent_calls,
+        "hard_timeout": bool(hard_timeout),
     }
     write_json(folder / "request.json", request)
     state = {
         "status": "NEW", "phase": "PREFLIGHT", "round": 1, "attempt": 0,
         "created_at": now(), "updated_at": now(), "pid": None, "feedback": [],
-        "request_hash": digest(folder / "request.json"), "results": {}, "error": "",
+        "request_hash": digest(folder / "request.json"), "results": {}, "error": "", "agent_calls": 0, "agent_attempts": [],
     }
     write_json(folder / "state.json", state)
     return folder
@@ -373,8 +387,21 @@ trong dự án, không thêm :số_dòng. Không lấy tổng khớp làm bằng
 
     def run(self):
         with project_lock(self.root):
-            if digest(self.folder / "request.json") != self.state["request_hash"]:
+            # A controller constructed before another controller finishes is stale.
+            # Reload only while owning the OS lock, before checking PID or phase.
+            self.state = json.loads((self.folder / "state.json").read_text(encoding="utf-8"))
+            request_path = self.folder / "request.json"
+            request_bytes = request_path.read_bytes()
+            if hashlib.sha256(request_bytes).hexdigest() != self.state["request_hash"]:
                 raise ValueError("Nhiệm vụ đã bị sửa giữa vòng. Tạo phiên mới với phạm vi rõ ràng.")
+            self.request = json.loads(request_bytes)
+            if Path(self.request["project"]).resolve() != self.root:
+                raise ValueError("Thư mục dự án đã thay đổi.")
+            hard = self.request.get("hard_timeout", False)
+            if hard and (self.request["allow_data_writes"] or self.is_dharma):
+                raise ValueError("Hard timeout not allowed for data transactions.")
+            if isinstance(self.runner, ProcessRunner):
+                self.runner.hard_timeout = hard
             if self.state["status"] in TERMINAL:
                 return self.state["status"]
             if pid_alive(self.state.get("pid")):
@@ -440,18 +467,50 @@ trong dự án, không thêm :số_dòng. Không lấy tổng khớp làm bằng
                         role = {"WORKER": "worker", "REVIEWER": "reviewer", "FINAL": "final"}[phase]
                         provider = agents[role]
                         folder = self.folder / f"round_{self.state['round']:02d}_{role}_{provider}_{self.state['attempt']:03d}"
+                        # Reserve before dispatch: crashes and failed calls consume budget.
+                        count = self.state.get("agent_calls", 0)
+                        limit = self.request.get("max_agent_calls", 30)
+                        if count >= limit:
+                            self.state["status"] = "LIMIT_REACHED"
+                            self.state["error"] = "Đã hết ngân sách lượt gọi Agent; tạo phiên mới sau khi kiểm tra."
+                            self.save()
+                            self.report()
+                            self.event(self.state["error"])
+                            return "LIMIT_REACHED"
                         folder.mkdir()
-                        result = self._call_agent(role, folder, provider)
-                        write_json(folder / "result.json", result)
-                        self.state["results"][role] = str(folder / "result.json")
-                        self.check_paths(result)
+                        record = {"role": role, "provider": provider, "round": self.state["round"],
+                                  "attempt": self.state["attempt"], "started_at": now(), "status": "DISPATCHED"}
+                        self.state["agent_calls"] = count + 1
+                        self.state.setdefault("agent_attempts", []).append(record)
+                        self.save()
+                        started = time.monotonic()
+                        try:
+                            result = self._call_agent(role, folder, provider)
+                            if role == "worker":
+                                validate(result, WORKER_SCHEMA)
+                                if not result["summary"].strip():
+                                    raise ValueError("Worker thiếu tóm tắt.")
+                            else:
+                                validate_review(result, self.request["criteria"])
+                                if not result["summary"].strip():
+                                    raise ValueError("Reviewer thiếu tóm tắt.")
+                            self.check_paths(result)
+                            write_json(folder / "result.json", result)
+                            self.state["results"][role] = str(folder / "result.json")
+                            record["status"] = "RETURNED"
+                        except Exception:
+                            record["status"] = "FAILED"
+                            raise
+                        finally:
+                            record["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                            record["finished_at"] = now()
+                            self.save()
                         if role == "worker":
                             if result["status"] == "BLOCKED" or result["blockers"]:
                                 self.state["phase"] = "PREFLIGHT"
                                 raise RuntimeError(f"Worker ({provider}) bị chặn: " + result["summary"])
                             self.state["phase"] = "POST_WORKER"
                         else:
-                            validate_review(result, self.request["criteria"])
                             self.state["phase"] = "POST_REVIEW" if role == "reviewer" else "POST_FINAL"
                     self.save()
             except Exception as e:
@@ -469,6 +528,7 @@ trong dự án, không thêm :số_dòng. Không lấy tổng khớp làm bằng
             f"- Trạng thái: **{self.state['status']}**",
             f"- Cập nhật: {now()}",
             f"- Vòng: {self.state['round']}/{self.request['max_rounds']}",
+            f"- Lượt gọi Agent: {self.state.get('agent_calls', 0)}/{self.request.get('max_agent_calls', 30)} (không phải token/chi phí)",
             f"- Phân công Agent: Worker=`{agents['worker']}`, Reviewer=`{agents['reviewer']}`, Final=`{agents['final']}`",
             "", self.request["task"], "", "## Kết quả các vai trò", "",
         ]
